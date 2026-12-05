@@ -73,6 +73,16 @@ A console message tells you when a settlement has problems.
 Set `bFix=1` in the ini, load the save, make a new hard save, then set `bFix=0` again.
 This repairs **every** settlement with problems, so use it with care.
 
+### Watch mode (catching the moment a grid breaks)
+
+With `bWatch=1` (default) the plugin checks a settlement's grid after every building action there:
+placing, moving, scrapping or storing an object. If a new problem appears and is still there at the
+next check (your next action, closing the workshop menu, or a scan), the log gets a
+`WATCH: power grid broke at ...` entry naming the action and the object, described while it still
+existed, plus the last few building actions in that settlement. You also get a console message.
+Problems that appear without any building action (for example from a script or another mod) are
+marked as such at the next scan.
+
 ### Log
 
 `Documents\My Games\Fallout4\F4SE\PowerGridDoctor.log` lists each problem id and every place that

@@ -16,6 +16,8 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
+#include <ctime>
+#include <deque>
 #include <format>
 #include <fstream>
 #include <map>
@@ -49,6 +51,7 @@ namespace PGD
 		bool fix{ false };
 		bool dumpAll{ false };
 		bool scanOnWorkshopMenu{ true };
+		bool watch{ true };
 	};
 
 	Settings g_settings;
@@ -93,6 +96,8 @@ namespace PGD
 				g_settings.dumpAll = enabled;
 			} else if (key == "bscanonworkshopmenu") {
 				g_settings.scanOnWorkshopMenu = enabled;
+			} else if (key == "bwatch") {
+				g_settings.watch = enabled;
 			}
 		}
 	}
@@ -207,6 +212,8 @@ namespace PGD
 		return (a_id >> 24) != 0xFF;
 	}
 
+	std::string DescribeObject(RE::TESObjectREFR* a_ref);
+
 	std::string Describe(std::uint32_t a_id)
 	{
 		switch (Inspect(a_id)) {
@@ -226,7 +233,16 @@ namespace PGD
 			break;
 		}
 
-		const auto ref = RE::TESForm::GetFormByID(a_id)->IsReference();
+		return DescribeObject(RE::TESForm::GetFormByID(a_id)->IsReference());
+	}
+
+	std::string DescribeObject(RE::TESObjectREFR* a_ref)
+	{
+		if (!a_ref) {
+			return "(none)";
+		}
+		const auto ref = a_ref;
+		const auto a_id = ref->GetFormID();
 		const auto base = ref->GetObjectReference();
 
 		const char* name = ref->GetDisplayFullName();
@@ -567,6 +583,194 @@ namespace PGD
 		return a_ref->extraList->GetByType<RE::Workshop::ExtraData>();
 	}
 
+	// ------------------------------------------------------------------
+	// Watch mode: catch the moment a grid breaks
+	// ------------------------------------------------------------------
+	//
+	// Every building action (placing, moving, scrapping/storing) is recorded with
+	// a description of the object, taken while it still exists. After each one the
+	// settlement's grid is checked. A new problem first becomes a "suspect" and is
+	// only reported if it's still there at the next check (the next building
+	// action, closing the workshop menu, or a scan), so the game's own cleanup has
+	// time to finish.
+
+	struct WorkshopAction
+	{
+		std::string   when;
+		std::string   action;  // "scrapped/stored", "moved", "placed"
+		std::uint32_t objectID{ 0 };
+		std::string   objectName;
+		std::string   object;  // full description
+	};
+
+	struct WatchState
+	{
+		std::deque<WorkshopAction>              recent;    // newest last
+		std::set<std::uint32_t>                 known;     // problem ids already reported
+		std::map<std::uint32_t, WorkshopAction> suspects;  // new ids waiting for confirmation
+		bool                                    hasBaseline{ false };
+	};
+
+	constexpr std::size_t kRecentActions = 8;
+
+	std::mutex                            g_watchLock;
+	std::map<std::uint32_t, WatchState>   g_watch;
+
+	std::string NowString()
+	{
+		const std::time_t now = std::time(nullptr);
+		std::tm           local{};
+#ifdef _WIN32
+		localtime_s(&local, &now);
+#else
+		localtime_r(&now, &local);
+#endif
+		return std::format("{:02}:{:02}:{:02}", local.tm_hour, local.tm_min, local.tm_sec);
+	}
+
+	void RecordAction(std::uint32_t a_workshop, WorkshopAction a_action)
+	{
+		std::scoped_lock lock{ g_watchLock };
+		auto&            recent = g_watch[a_workshop].recent;
+		recent.push_back(std::move(a_action));
+		while (recent.size() > kRecentActions) {
+			recent.pop_front();
+		}
+	}
+
+	struct WatchResult
+	{
+		std::vector<std::pair<std::uint32_t, WorkshopAction>> confirmed;    // broke right after a building action
+		std::set<std::uint32_t>                               unexplained;  // new, but no building action explains it
+	};
+
+	// Compares a check's problem ids with what's already known for the workshop.
+	// a_current: the building action that triggered this check, if any.
+	WatchResult EvaluateWatch(std::uint32_t a_workshop, const std::set<std::uint32_t>& a_problems, const WorkshopAction* a_current)
+	{
+		WatchResult      result;
+		std::scoped_lock lock{ g_watchLock };
+		auto&            state = g_watch[a_workshop];
+
+		// Suspects from the previous check that are still there are real.
+		for (const auto& [id, action] : state.suspects) {
+			if (a_problems.contains(id)) {
+				result.confirmed.emplace_back(id, action);
+			}
+		}
+		state.suspects.clear();
+
+		// Forget known ids that are gone, so they count as new if they come back.
+		std::set<std::uint32_t> known;
+		for (const auto id : state.known) {
+			if (a_problems.contains(id)) {
+				known.insert(id);
+			}
+		}
+		for (const auto& [id, action] : result.confirmed) {
+			known.insert(id);
+		}
+
+		for (const auto id : a_problems) {
+			if (known.contains(id)) {
+				continue;
+			}
+			if (a_current) {
+				state.suspects[id] = *a_current;  // confirm at the next check
+			} else {
+				if (state.hasBaseline) {
+					result.unexplained.insert(id);
+				}
+				known.insert(id);
+			}
+		}
+
+		state.known = std::move(known);
+		state.hasBaseline = true;
+		return result;
+	}
+
+	void SetKnownProblems(std::uint32_t a_workshop, std::set<std::uint32_t> a_problems)
+	{
+		std::scoped_lock lock{ g_watchLock };
+		auto&            state = g_watch[a_workshop];
+		state.known = std::move(a_problems);
+		state.suspects.clear();
+		state.hasBaseline = true;
+	}
+
+	std::vector<std::uint32_t> WorkshopsWithSuspects()
+	{
+		std::scoped_lock           lock{ g_watchLock };
+		std::vector<std::uint32_t> result;
+		for (const auto& [id, state] : g_watch) {
+			if (!state.suspects.empty()) {
+				result.push_back(id);
+			}
+		}
+		return result;
+	}
+
+	void LogRecentActions(std::uint32_t a_workshop)
+	{
+		std::vector<WorkshopAction> recent;
+		{
+			std::scoped_lock lock{ g_watchLock };
+			const auto       it = g_watch.find(a_workshop);
+			if (it != g_watch.end()) {
+				recent.assign(it->second.recent.begin(), it->second.recent.end());
+			}
+		}
+		if (recent.empty()) {
+			REX::INFO("    no building actions were seen here since the save loaded, so something else caused it (for example a script or another mod)");
+			return;
+		}
+		REX::INFO("    recent building actions here (oldest first):");
+		for (const auto& action : recent) {
+			REX::INFO("      [{}] {} {}", action.when, action.action, action.object);
+		}
+	}
+
+	void LogFinding(std::uint32_t a_id, const Finding& a_finding)
+	{
+		REX::INFO("  PROBLEM [{:08X}] {}{}, referenced from:", a_id, StatusName(a_finding.status),
+			a_finding.status == Status::kNotReference ? FormTypeNote(a_id) : std::string{});
+		for (const auto& where : a_finding.referencedFrom) {
+			REX::INFO("    - {}", where);
+		}
+		for (const auto holder : a_finding.heldBy) {
+			REX::INFO("    held by {}", Describe(holder));
+		}
+	}
+
+	// Logs grid breaks that were confirmed right after a building action.
+	void LogConfirmedBreaks(std::uint32_t a_workshop, const std::string& a_name, const Findings& a_findings, const WatchResult& a_result)
+	{
+		if (a_result.confirmed.empty()) {
+			return;
+		}
+		REX::INFO("==== WATCH: power grid broke at {} [{:08X}] ====", a_name, a_workshop);
+		for (const auto& [id, action] : a_result.confirmed) {
+			REX::INFO("  right after: [{}] {} {}", action.when, action.action, action.object);
+			if (id == action.objectID) {
+				REX::INFO("  -> the game did not fully remove that object from the power grid");
+			}
+			if (const auto it = a_findings.find(id); it != a_findings.end()) {
+				LogFinding(id, it->second);
+			}
+		}
+		LogRecentActions(a_workshop);
+
+		const auto& first = a_result.confirmed.front().second;
+		if (const auto console = RE::ConsoleLog::GetSingleton()) {
+			console->Log("PowerGridDoctor: power grid broke at {} right after {} \"{}\". See PowerGridDoctor.log",
+				a_name, first.action, first.objectName);
+		}
+	}
+
+	// Checks one workshop's grid for the watch (no repair, no full report).
+	void WatchCheck(std::uint32_t a_workshop, const WorkshopAction* a_current);
+
 	// Checks one workshop, logs the result and, if asked, repairs it.
 	WorkshopStatus ProcessWorkshop(RE::TESObjectREFR* a_workshop, RE::Workshop::ExtraData& a_extra, bool a_repair, bool a_logHealthy, std::size_t& a_removed)
 	{
@@ -583,6 +787,17 @@ namespace PGD
 		status.problems = findings.size();
 		status.pluginLocalLinks = unmappedLinks;
 
+		std::set<std::uint32_t> problemIds;
+		for (const auto& [id, finding] : findings) {
+			problemIds.insert(id);
+		}
+
+		WatchResult watch;
+		if (g_settings.watch) {
+			watch = EvaluateWatch(status.id, problemIds, nullptr);
+			LogConfirmedBreaks(status.id, status.name, findings, watch);
+		}
+
 		if (findings.empty() && !g_settings.dumpAll) {
 			if (a_logHealthy) {
 				REX::INFO("workshop [{:08X}] {}: {} grid(s), {} objects, OK{}",
@@ -590,11 +805,6 @@ namespace PGD
 					unmappedLinks ? std::format(" ({} harmless links in plugin data, left alone)", unmappedLinks) : std::string{});
 			}
 			return status;
-		}
-
-		std::set<std::uint32_t> problemIds;
-		for (const auto& [id, finding] : findings) {
-			problemIds.insert(id);
 		}
 
 		if (!a_repair && !g_settings.dumpAll && !findings.empty()) {
@@ -622,14 +832,12 @@ namespace PGD
 		}
 
 		for (const auto& [id, finding] : findings) {
-			REX::INFO("  PROBLEM [{:08X}] {}{}, referenced from:", id, StatusName(finding.status),
-				finding.status == Status::kNotReference ? FormTypeNote(id) : std::string{});
-			for (const auto& where : finding.referencedFrom) {
-				REX::INFO("    - {}", where);
-			}
-			for (const auto holder : finding.heldBy) {
-				REX::INFO("    held by {}", Describe(holder));
-			}
+			LogFinding(id, finding);
+		}
+
+		if (!watch.unexplained.empty()) {
+			REX::INFO("  {} of these appeared since the last check without being caught right after a building action:", watch.unexplained.size());
+			LogRecentActions(status.id);
 		}
 
 		if (a_repair) {
@@ -639,6 +847,12 @@ namespace PGD
 			std::set<std::uint32_t> after;
 			const auto              remaining = Analyze(a_extra, after);
 			REX::INFO("  FIX: removed {} entries, {} problem id(s) remain", removed, remaining.size());
+
+			std::set<std::uint32_t> remainingIds;
+			for (const auto& [id, finding] : remaining) {
+				remainingIds.insert(id);
+			}
+			SetKnownProblems(status.id, remainingIds);
 
 			status.problems = remaining.size();
 			status.objects = after.size();
@@ -770,6 +984,97 @@ namespace PGD
 	// Events
 	// ------------------------------------------------------------------
 
+	void WatchCheck(std::uint32_t a_workshop, const WorkshopAction* a_current)
+	{
+		const auto form = RE::TESForm::GetFormByID(a_workshop);
+		const auto workshop = form ? form->IsReference() : nullptr;
+		const auto extra = GetWorkshopData(workshop);
+		if (!extra) {
+			return;
+		}
+
+		std::set<std::uint32_t> members;
+		const auto              findings = Analyze(*extra, members);
+
+		std::set<std::uint32_t> problemIds;
+		for (const auto& [id, finding] : findings) {
+			problemIds.insert(id);
+		}
+
+		const auto result = EvaluateWatch(a_workshop, problemIds, a_current);
+		if (result.confirmed.empty()) {
+			return;
+		}
+
+		const auto name = WorkshopName(workshop);
+		LogConfirmedBreaks(a_workshop, name, findings, result);
+		g_lastLogged[a_workshop] = problemIds;
+
+		std::scoped_lock lock{ g_statusLock };
+		const auto       it = std::ranges::find(g_status, a_workshop, &WorkshopStatus::id);
+		if (it != g_status.end()) {
+			it->problems = findings.size();
+			it->lastAction = std::format("Broke right after {} \"{}\" - see log", result.confirmed.front().second.action,
+				result.confirmed.front().second.objectName);
+		}
+	}
+
+	class WorkshopWatcher final :
+		public RE::BSTEventSink<RE::Workshop::ItemDestroyedEvent>,
+		public RE::BSTEventSink<RE::Workshop::ItemMovedEvent>,
+		public RE::BSTEventSink<RE::Workshop::ItemPlacedEvent>
+	{
+	public:
+		static WorkshopWatcher* GetSingleton()
+		{
+			static WorkshopWatcher singleton;
+			return std::addressof(singleton);
+		}
+
+		RE::BSEventNotifyControl ProcessEvent(const RE::Workshop::ItemDestroyedEvent& a_event, RE::BSTEventSource<RE::Workshop::ItemDestroyedEvent>*) override
+		{
+			Handle(a_event.workshop.get(), a_event.objectDestroyed.get(), "scrapped/stored");
+			return RE::BSEventNotifyControl::kContinue;
+		}
+
+		RE::BSEventNotifyControl ProcessEvent(const RE::Workshop::ItemMovedEvent& a_event, RE::BSTEventSource<RE::Workshop::ItemMovedEvent>*) override
+		{
+			Handle(a_event.workshop.get(), a_event.movedItem.get(), "moved");
+			return RE::BSEventNotifyControl::kContinue;
+		}
+
+		RE::BSEventNotifyControl ProcessEvent(const RE::Workshop::ItemPlacedEvent& a_event, RE::BSTEventSource<RE::Workshop::ItemPlacedEvent>*) override
+		{
+			Handle(a_event.workshop.get(), a_event.placedItem.get(), "placed");
+			return RE::BSEventNotifyControl::kContinue;
+		}
+
+	private:
+		static void Handle(RE::TESObjectREFR* a_workshop, RE::TESObjectREFR* a_object, const char* a_action)
+		{
+			if (!g_settings.watch || !a_workshop || !a_object) {
+				return;
+			}
+
+			// Describe the object now, while it still exists.
+			WorkshopAction action;
+			action.when = NowString();
+			action.action = a_action;
+			action.objectID = a_object->GetFormID();
+			const char* name = a_object->GetDisplayFullName();
+			action.objectName = name ? name : "";
+			action.object = DescribeObject(a_object);
+
+			const auto workshopID = a_workshop->GetFormID();
+			RecordAction(workshopID, action);
+
+			// Check the grid on the main thread, after the game has handled the action.
+			if (const auto tasks = F4SE::GetTaskInterface()) {
+				tasks->AddTask([workshopID, action]() { WatchCheck(workshopID, std::addressof(action)); });
+			}
+		}
+	};
+
 	class MenuWatcher final :
 		public RE::BSTEventSink<RE::MenuOpenCloseEvent>
 	{
@@ -782,12 +1087,24 @@ namespace PGD
 
 		RE::BSEventNotifyControl ProcessEvent(const RE::MenuOpenCloseEvent& a_event, RE::BSTEventSource<RE::MenuOpenCloseEvent>*) override
 		{
-			if (a_event.opening && a_event.menuName == "WorkshopMenu"sv) {
-				// Menu events arrive on a UI job thread. Run the scan on the
-				// main thread so we don't read grids while the game edits them.
-				if (const auto tasks = F4SE::GetTaskInterface()) {
-					tasks->AddTask([]() { ScanAll("workshop menu opened"sv, false); });
-				}
+			if (a_event.menuName != "WorkshopMenu"sv) {
+				return RE::BSEventNotifyControl::kContinue;
+			}
+			// Menu events arrive on a UI job thread. Work on the main thread so
+			// we don't read grids while the game edits them.
+			const auto tasks = F4SE::GetTaskInterface();
+			if (!tasks) {
+				return RE::BSEventNotifyControl::kContinue;
+			}
+			if (a_event.opening && g_settings.scanOnWorkshopMenu) {
+				tasks->AddTask([]() { ScanAll("workshop menu opened"sv, false); });
+			} else if (!a_event.opening && g_settings.watch) {
+				// Leaving workshop mode: confirm any grid breaks still pending.
+				tasks->AddTask([]() {
+					for (const auto workshop : WorkshopsWithSuspects()) {
+						WatchCheck(workshop, nullptr);
+					}
+				});
 			}
 			return RE::BSEventNotifyControl::kContinue;
 		}
@@ -797,15 +1114,25 @@ namespace PGD
 	{
 		switch (a_msg->type) {
 		case F4SE::MessagingInterface::kGameDataReady:
-			if (g_settings.scanOnWorkshopMenu) {
+			if (g_settings.scanOnWorkshopMenu || g_settings.watch) {
 				if (const auto ui = RE::UI::GetSingleton()) {
 					ui->RegisterSink<RE::MenuOpenCloseEvent>(MenuWatcher::GetSingleton());
 					REX::INFO("Watching for the workshop menu");
 				}
 			}
+			if (g_settings.watch) {
+				RE::Workshop::RegisterForItemDestroyed(WorkshopWatcher::GetSingleton());
+				RE::Workshop::RegisterForItemMoved(WorkshopWatcher::GetSingleton());
+				RE::Workshop::RegisterForItemPlaced(WorkshopWatcher::GetSingleton());
+				REX::INFO("Watch mode on: checking grids after every building action");
+			}
 			break;
 		case F4SE::MessagingInterface::kPostLoadGame:
 			g_lastLogged.clear();
+			{
+				std::scoped_lock lock{ g_watchLock };
+				g_watch.clear();
+			}
 			ScanAll("save loaded"sv, true);
 			break;
 		case F4SE::MessagingInterface::kNewGame:
@@ -815,6 +1142,10 @@ namespace PGD
 				g_lastMessage.clear();
 			}
 			g_lastLogged.clear();
+			{
+				std::scoped_lock lock{ g_watchLock };
+				g_watch.clear();
+			}
 			break;
 		default:
 			break;
@@ -852,8 +1183,8 @@ F4SE_PLUGIN_LOAD(const F4SE::LoadInterface* a_f4se)
 		REX::FModule::IsRuntimeOG() ? "old-gen" : (REX::FModule::IsRuntimeNG() ? "next-gen" : "Anniversary"));
 
 	PGD::LoadSettings();
-	REX::INFO("PowerGridDoctor loaded: bFix={} bDumpAll={} bScanOnWorkshopMenu={}",
-		PGD::g_settings.fix, PGD::g_settings.dumpAll, PGD::g_settings.scanOnWorkshopMenu);
+	REX::INFO("PowerGridDoctor loaded: bFix={} bDumpAll={} bScanOnWorkshopMenu={} bWatch={}",
+		PGD::g_settings.fix, PGD::g_settings.dumpAll, PGD::g_settings.scanOnWorkshopMenu, PGD::g_settings.watch);
 
 	const auto messaging = F4SE::GetMessagingInterface();
 	if (!messaging || !messaging->RegisterListener(PGD::OnMessage)) {
