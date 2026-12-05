@@ -822,8 +822,10 @@ namespace PGD
 			status.id, status.name, pos.x, pos.y, pos.z, status.grids, status.objects, findings.size(),
 			unmappedLinks ? std::format(", {} harmless links in plugin data", unmappedLinks) : std::string{});
 
-		// The full grid can be thousands of lines; only write it when asked.
-		if (g_settings.dumpAll) {
+		// The full grid can be thousands of lines; only write it when asked, and
+		// only once per save load (a_logHealthy) or when repairing, not on every
+		// menu open and rescan.
+		if (g_settings.dumpAll && (a_logHealthy || a_repair)) {
 			DumpGrids(a_extra);
 		}
 
