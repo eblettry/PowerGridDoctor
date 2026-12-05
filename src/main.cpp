@@ -14,6 +14,7 @@
 #include "PGD.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstdint>
 #include <ctime>
@@ -613,6 +614,10 @@ namespace PGD
 
 	constexpr std::size_t kRecentActions = 8;
 
+	// Building actions seen since the save loaded; shown in each scan's summary
+	// so a log proves watch mode is receiving events even when nothing breaks.
+	std::atomic<std::uint32_t> g_actionsWatched{ 0 };
+
 	std::mutex                            g_watchLock;
 	std::map<std::uint32_t, WatchState>   g_watch;
 
@@ -887,9 +892,10 @@ namespace PGD
 			statuses.push_back(std::move(status));
 		}
 
-		REX::INFO("==== Scan done: {} workshop(s), {} with problems{} ====",
+		REX::INFO("==== Scan done: {} workshop(s), {} with problems{}{} ====",
 			workshops.size(), withProblems,
-			repairAll ? std::format(", {} entries removed", totalRemoved) : std::string{});
+			repairAll ? std::format(", {} entries removed", totalRemoved) : std::string{},
+			g_settings.watch ? std::format(", {} building action(s) watched since load", g_actionsWatched.load()) : std::string{});
 
 		{
 			std::scoped_lock lock{ g_statusLock };
@@ -1069,6 +1075,7 @@ namespace PGD
 
 			const auto workshopID = a_workshop->GetFormID();
 			RecordAction(workshopID, action);
+			++g_actionsWatched;
 
 			// Check the grid on the main thread, after the game has handled the action.
 			if (const auto tasks = F4SE::GetTaskInterface()) {
@@ -1135,6 +1142,7 @@ namespace PGD
 				std::scoped_lock lock{ g_watchLock };
 				g_watch.clear();
 			}
+			g_actionsWatched = 0;
 			ScanAll("save loaded"sv, true);
 			break;
 		case F4SE::MessagingInterface::kNewGame:
@@ -1148,6 +1156,7 @@ namespace PGD
 				std::scoped_lock lock{ g_watchLock };
 				g_watch.clear();
 			}
+			g_actionsWatched = 0;
 			break;
 		default:
 			break;
