@@ -83,6 +83,12 @@ existed, plus the last few building actions in that settlement. You also get a c
 Problems that appear without any building action (for example from a script or another mod) are
 marked as such at the next scan.
 
+What caught each problem (date and time, the action and object, and the building actions in that
+settlement at the time) is stored in the save's F4SE co-save. Every scan lists every unrepaired
+problem in full together with that record ("first caught ..."), even after quitting or reloading,
+until the settlement is repaired. Problems that were already broken before watch mode could see them
+say "cause unknown".
+
 ### Log
 
 `Documents\My Games\Fallout4\F4SE\PowerGridDoctor.log` lists each problem id and every place that

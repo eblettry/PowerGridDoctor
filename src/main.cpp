@@ -551,10 +551,6 @@ namespace PGD
 	// Results shared with the menu page (UI.cpp)
 	// ------------------------------------------------------------------
 
-	// Problem ids last written to the log per workshop, so repeated scans
-	// don't write the same details again. Cleared when a save loads.
-	std::map<std::uint32_t, std::set<std::uint32_t>> g_lastLogged;
-
 	std::mutex                  g_statusLock;
 	std::vector<WorkshopStatus> g_status;
 	std::string                 g_lastMessage;
@@ -631,6 +627,18 @@ namespace PGD
 		localtime_r(&now, &local);
 #endif
 		return std::format("{:02}:{:02}:{:02}", local.tm_hour, local.tm_min, local.tm_sec);
+	}
+
+	std::string TodayString()
+	{
+		const std::time_t now = std::time(nullptr);
+		std::tm           local{};
+#ifdef _WIN32
+		localtime_s(&local, &now);
+#else
+		localtime_r(&now, &local);
+#endif
+		return std::format("{:04}-{:02}-{:02}", local.tm_year + 1900, local.tm_mon + 1, local.tm_mday);
 	}
 
 	void RecordAction(std::uint32_t a_workshop, WorkshopAction a_action)
@@ -716,24 +724,190 @@ namespace PGD
 		return result;
 	}
 
-	void LogRecentActions(std::uint32_t a_workshop)
+	std::vector<std::string> RecentActionLines(std::uint32_t a_workshop)
 	{
-		std::vector<WorkshopAction> recent;
-		{
-			std::scoped_lock lock{ g_watchLock };
-			const auto       it = g_watch.find(a_workshop);
-			if (it != g_watch.end()) {
-				recent.assign(it->second.recent.begin(), it->second.recent.end());
+		std::vector<std::string> lines;
+		std::scoped_lock         lock{ g_watchLock };
+		const auto               it = g_watch.find(a_workshop);
+		if (it != g_watch.end()) {
+			for (const auto& action : it->second.recent) {
+				lines.push_back(std::format("[{}] {} {}", action.when, action.action, action.object));
 			}
 		}
-		if (recent.empty()) {
+		return lines;
+	}
+
+	void LogRecentActions(std::uint32_t a_workshop)
+	{
+		const auto lines = RecentActionLines(a_workshop);
+		if (lines.empty()) {
 			REX::INFO("    no building actions were seen here since the save loaded, so something else caused it (for example a script or another mod)");
 			return;
 		}
 		REX::INFO("    recent building actions here (oldest first):");
-		for (const auto& action : recent) {
-			REX::INFO("      [{}] {} {}", action.when, action.action, action.object);
+		for (const auto& line : lines) {
+			REX::INFO("      {}", line);
 		}
+	}
+
+	// ------------------------------------------------------------------
+	// Break records: what caught each problem, kept until it's repaired
+	// ------------------------------------------------------------------
+	//
+	// Stored in the save's F4SE co-save, so the cause of a break is still in the
+	// log after quitting or reloading, until the settlement is repaired.
+
+	struct BreakRecord
+	{
+		std::string              when;    // real date and time it was caught
+		std::string              cause;
+		std::vector<std::string> recent;  // building actions in that settlement at the time
+	};
+
+	std::mutex                                                        g_breaksLock;
+	std::map<std::uint32_t, std::map<std::uint32_t, BreakRecord>>     g_breaks;  // workshop -> problem id -> record
+
+	void AddBreakRecord(std::uint32_t a_workshop, std::uint32_t a_problem, BreakRecord a_record)
+	{
+		std::scoped_lock lock{ g_breaksLock };
+		g_breaks[a_workshop].try_emplace(a_problem, std::move(a_record));  // keep the first record
+	}
+
+	// Drops records for problems that are gone (repaired, or fixed themselves).
+	void PruneBreakRecords(std::uint32_t a_workshop, const std::set<std::uint32_t>& a_stillBroken)
+	{
+		std::scoped_lock lock{ g_breaksLock };
+		const auto       it = g_breaks.find(a_workshop);
+		if (it == g_breaks.end()) {
+			return;
+		}
+		std::erase_if(it->second, [&](const auto& a_entry) { return !a_stillBroken.contains(a_entry.first); });
+		if (it->second.empty()) {
+			g_breaks.erase(it);
+		}
+	}
+
+	void LogBreakRecord(std::uint32_t a_workshop, std::uint32_t a_problem)
+	{
+		std::optional<BreakRecord> record;
+		{
+			std::scoped_lock lock{ g_breaksLock };
+			if (const auto ws = g_breaks.find(a_workshop); ws != g_breaks.end()) {
+				if (const auto it = ws->second.find(a_problem); it != ws->second.end()) {
+					record = it->second;
+				}
+			}
+		}
+		if (!record) {
+			if (g_settings.watch) {
+				REX::INFO("    cause unknown: it was already broken before watch mode could catch it");
+			}
+			return;
+		}
+		REX::INFO("    first caught {}: {}", record->when, record->cause);
+		if (!record->recent.empty()) {
+			REX::INFO("    building actions here at the time (oldest first):");
+			for (const auto& line : record->recent) {
+				REX::INFO("      {}", line);
+			}
+		}
+	}
+
+	constexpr std::uint32_t kCoSaveID = 'PGDR';
+	constexpr std::uint32_t kBreaksRecord = 'BRKS';
+	constexpr std::uint32_t kBreaksVersion = 1;
+
+	void WriteString(const F4SE::SerializationInterface* a_intfc, const std::string& a_str)
+	{
+		const auto length = static_cast<std::uint32_t>(a_str.size());
+		a_intfc->WriteRecordData(length);
+		if (length) {
+			a_intfc->WriteRecordData(a_str.data(), length);
+		}
+	}
+
+	bool ReadString(const F4SE::SerializationInterface* a_intfc, std::string& a_str)
+	{
+		std::uint32_t length = 0;
+		if (a_intfc->ReadRecordData(length) != sizeof(length) || length > (1u << 20)) {
+			return false;
+		}
+		a_str.resize(length);
+		return length == 0 || a_intfc->ReadRecordData(a_str.data(), length) == length;
+	}
+
+	void OnCoSave(const F4SE::SerializationInterface* a_intfc)
+	{
+		std::scoped_lock lock{ g_breaksLock };
+		if (!a_intfc->OpenRecord(kBreaksRecord, kBreaksVersion)) {
+			REX::INFO("Could not write break records to the co-save");
+			return;
+		}
+		a_intfc->WriteRecordData(static_cast<std::uint32_t>(g_breaks.size()));
+		for (const auto& [workshop, problems] : g_breaks) {
+			a_intfc->WriteRecordData(workshop);
+			a_intfc->WriteRecordData(static_cast<std::uint32_t>(problems.size()));
+			for (const auto& [problem, record] : problems) {
+				a_intfc->WriteRecordData(problem);
+				WriteString(a_intfc, record.when);
+				WriteString(a_intfc, record.cause);
+				a_intfc->WriteRecordData(static_cast<std::uint32_t>(record.recent.size()));
+				for (const auto& line : record.recent) {
+					WriteString(a_intfc, line);
+				}
+			}
+		}
+	}
+
+	void OnCoSaveLoad(const F4SE::SerializationInterface* a_intfc)
+	{
+		std::scoped_lock lock{ g_breaksLock };
+		g_breaks.clear();
+
+		std::uint32_t type = 0, version = 0, length = 0;
+		while (a_intfc->GetNextRecordInfo(type, version, length)) {
+			if (type != kBreaksRecord || version != kBreaksVersion) {
+				continue;
+			}
+			std::uint32_t workshops = 0;
+			if (a_intfc->ReadRecordData(workshops) != sizeof(workshops)) {
+				break;
+			}
+			for (std::uint32_t w = 0; w < workshops; ++w) {
+				std::uint32_t workshop = 0, count = 0;
+				if (a_intfc->ReadRecordData(workshop) != sizeof(workshop) || a_intfc->ReadRecordData(count) != sizeof(count)) {
+					return;
+				}
+				// Plugin form ids can move if the load order changed since saving.
+				const auto resolvedWorkshop = a_intfc->ResolveFormID(workshop);
+				for (std::uint32_t i = 0; i < count; ++i) {
+					std::uint32_t problem = 0, recentCount = 0;
+					BreakRecord   record;
+					if (a_intfc->ReadRecordData(problem) != sizeof(problem) ||
+						!ReadString(a_intfc, record.when) || !ReadString(a_intfc, record.cause) ||
+						a_intfc->ReadRecordData(recentCount) != sizeof(recentCount) || recentCount > 1000) {
+						return;
+					}
+					for (std::uint32_t r = 0; r < recentCount; ++r) {
+						std::string line;
+						if (!ReadString(a_intfc, line)) {
+							return;
+						}
+						record.recent.push_back(std::move(line));
+					}
+					const auto resolvedProblem = a_intfc->ResolveFormID(problem);
+					if (resolvedWorkshop && resolvedProblem) {
+						g_breaks[*resolvedWorkshop].try_emplace(*resolvedProblem, std::move(record));
+					}
+				}
+			}
+		}
+	}
+
+	void OnCoSaveRevert(const F4SE::SerializationInterface*)
+	{
+		std::scoped_lock lock{ g_breaksLock };
+		g_breaks.clear();
 	}
 
 	void LogFinding(std::uint32_t a_id, const Finding& a_finding)
@@ -749,22 +923,34 @@ namespace PGD
 	}
 
 	// Logs grid breaks that were confirmed right after a building action.
-	void LogConfirmedBreaks(std::uint32_t a_workshop, const std::string& a_name, const Findings& a_findings, const WatchResult& a_result)
+	// a_details: write the problems too. Scans pass false because they list every
+	// problem (with its break record) right afterwards anyway.
+	void LogConfirmedBreaks(std::uint32_t a_workshop, const std::string& a_name, const Findings& a_findings, const WatchResult& a_result, bool a_details)
 	{
 		if (a_result.confirmed.empty()) {
 			return;
 		}
-		REX::INFO("==== WATCH: power grid broke at {} [{:08X}] ====", a_name, a_workshop);
+
+		const auto recent = RecentActionLines(a_workshop);
+		const auto today = TodayString();
 		for (const auto& [id, action] : a_result.confirmed) {
-			REX::INFO("  right after: [{}] {} {}", action.when, action.action, action.object);
-			if (id == action.objectID) {
-				REX::INFO("  -> the game did not fully remove that object from the power grid");
-			}
-			if (const auto it = a_findings.find(id); it != a_findings.end()) {
-				LogFinding(id, it->second);
+			BreakRecord record;
+			record.when = std::format("{} {}", today, action.when);
+			record.cause = std::format("broke right after {} {}{}", action.action, action.object,
+				id == action.objectID ? " (the game did not fully remove that object from the power grid)" : "");
+			record.recent = recent;
+			AddBreakRecord(a_workshop, id, std::move(record));
+		}
+
+		REX::INFO("==== WATCH: power grid broke at {} [{:08X}] ====", a_name, a_workshop);
+		if (a_details) {
+			for (const auto& [id, action] : a_result.confirmed) {
+				if (const auto it = a_findings.find(id); it != a_findings.end()) {
+					LogFinding(id, it->second);
+					LogBreakRecord(a_workshop, id);
+				}
 			}
 		}
-		LogRecentActions(a_workshop);
 
 		const auto& first = a_result.confirmed.front().second;
 		if (const auto console = RE::ConsoleLog::GetSingleton()) {
@@ -796,11 +982,12 @@ namespace PGD
 		for (const auto& [id, finding] : findings) {
 			problemIds.insert(id);
 		}
+		PruneBreakRecords(status.id, problemIds);
 
 		WatchResult watch;
 		if (g_settings.watch) {
 			watch = EvaluateWatch(status.id, problemIds, nullptr);
-			LogConfirmedBreaks(status.id, status.name, findings, watch);
+			LogConfirmedBreaks(status.id, status.name, findings, watch, false);
 		}
 
 		if (findings.empty() && !g_settings.dumpAll) {
@@ -811,16 +998,6 @@ namespace PGD
 			}
 			return status;
 		}
-
-		if (!a_repair && !g_settings.dumpAll && !findings.empty()) {
-			const auto last = g_lastLogged.find(status.id);
-			if (last != g_lastLogged.end() && last->second == problemIds) {
-				REX::INFO("workshop [{:08X}] {}: same {} problem id(s) as the last scan (details above)",
-					status.id, status.name, findings.size());
-				return status;
-			}
-		}
-		g_lastLogged[status.id] = problemIds;
 
 		const auto& pos = a_workshop->data.location;
 		REX::INFO("workshop [{:08X}] {} at ({:.0f}, {:.0f}, {:.0f}): {} grid(s), {} objects, {} problem id(s){}",
@@ -838,13 +1015,23 @@ namespace PGD
 			return status;
 		}
 
-		for (const auto& [id, finding] : findings) {
-			LogFinding(id, finding);
+		if (!watch.unexplained.empty()) {
+			const auto recent = RecentActionLines(status.id);
+			const auto when = std::format("{} {}", TodayString(), NowString());
+			for (const auto id : watch.unexplained) {
+				BreakRecord record;
+				record.when = when;
+				record.cause = recent.empty() ?
+				                   "appeared with no building action in this settlement since the save loaded (a script or another mod?)" :
+				                   "appeared since the last check, but not right after a building action";
+				record.recent = recent;
+				AddBreakRecord(status.id, id, std::move(record));
+			}
 		}
 
-		if (!watch.unexplained.empty()) {
-			REX::INFO("  {} of these appeared since the last check without being caught right after a building action:", watch.unexplained.size());
-			LogRecentActions(status.id);
+		for (const auto& [id, finding] : findings) {
+			LogFinding(id, finding);
+			LogBreakRecord(status.id, id);
 		}
 
 		if (a_repair) {
@@ -860,6 +1047,7 @@ namespace PGD
 				remainingIds.insert(id);
 			}
 			SetKnownProblems(status.id, remainingIds);
+			PruneBreakRecords(status.id, remainingIds);
 
 			status.problems = remaining.size();
 			status.objects = after.size();
@@ -1015,8 +1203,7 @@ namespace PGD
 		}
 
 		const auto name = WorkshopName(workshop);
-		LogConfirmedBreaks(a_workshop, name, findings, result);
-		g_lastLogged[a_workshop] = problemIds;
+		LogConfirmedBreaks(a_workshop, name, findings, result, true);
 
 		std::scoped_lock lock{ g_statusLock };
 		const auto       it = std::ranges::find(g_status, a_workshop, &WorkshopStatus::id);
@@ -1159,7 +1346,6 @@ namespace PGD
 			}
 			break;
 		case F4SE::MessagingInterface::kPostLoadGame:
-			g_lastLogged.clear();
 			{
 				std::scoped_lock lock{ g_watchLock };
 				g_watch.clear();
@@ -1174,7 +1360,6 @@ namespace PGD
 				g_status.clear();
 				g_lastMessage.clear();
 			}
-			g_lastLogged.clear();
 			{
 				std::scoped_lock lock{ g_watchLock };
 				g_watch.clear();
@@ -1225,6 +1410,13 @@ F4SE_PLUGIN_LOAD(const F4SE::LoadInterface* a_f4se)
 	if (!messaging || !messaging->RegisterListener(PGD::OnMessage)) {
 		REX::ERROR("Failed to register the F4SE message listener");
 		return false;
+	}
+
+	if (const auto serialization = F4SE::GetSerializationInterface()) {
+		serialization->SetUniqueID(PGD::kCoSaveID);
+		serialization->SetSaveCallback(PGD::OnCoSave);
+		serialization->SetLoadCallback(PGD::OnCoSaveLoad);
+		serialization->SetRevertCallback(PGD::OnCoSaveRevert);
 	}
 
 	PGD::RegisterMenu();
