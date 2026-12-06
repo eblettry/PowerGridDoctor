@@ -1075,7 +1075,9 @@ namespace PGD
 
 			const auto workshopID = a_workshop->GetFormID();
 			RecordAction(workshopID, action);
-			++g_actionsWatched;
+			if (++g_actionsWatched == 1) {
+				REX::INFO("Watch: receiving building actions");
+			}
 
 			// Check the grid on the main thread, after the game has handled the action.
 			if (const auto tasks = F4SE::GetTaskInterface()) {
@@ -1083,6 +1085,23 @@ namespace PGD
 			}
 		}
 	};
+
+	// The game seems to drop event subscriptions when a save loads, so subscribe
+	// again after every load, on New Game and whenever the workshop menu opens.
+	// Unsubscribing first makes this safe to repeat.
+	void SubscribeToBuildingEvents()
+	{
+		if (!g_settings.watch) {
+			return;
+		}
+		const auto sink = WorkshopWatcher::GetSingleton();
+		RE::Workshop::UnregisterForItemDestroyed(sink);
+		RE::Workshop::UnregisterForItemMoved(sink);
+		RE::Workshop::UnregisterForItemPlaced(sink);
+		RE::Workshop::RegisterForItemDestroyed(sink);
+		RE::Workshop::RegisterForItemMoved(sink);
+		RE::Workshop::RegisterForItemPlaced(sink);
+	}
 
 	class MenuWatcher final :
 		public RE::BSTEventSink<RE::MenuOpenCloseEvent>
@@ -1105,8 +1124,13 @@ namespace PGD
 			if (!tasks) {
 				return RE::BSEventNotifyControl::kContinue;
 			}
-			if (a_event.opening && g_settings.scanOnWorkshopMenu) {
-				tasks->AddTask([]() { ScanAll("workshop menu opened"sv, false); });
+			if (a_event.opening) {
+				tasks->AddTask([]() {
+					SubscribeToBuildingEvents();
+					if (g_settings.scanOnWorkshopMenu) {
+						ScanAll("workshop menu opened"sv, false);
+					}
+				});
 			} else if (!a_event.opening && g_settings.watch) {
 				// Leaving workshop mode: confirm any grid breaks still pending.
 				tasks->AddTask([]() {
@@ -1130,9 +1154,7 @@ namespace PGD
 				}
 			}
 			if (g_settings.watch) {
-				RE::Workshop::RegisterForItemDestroyed(WorkshopWatcher::GetSingleton());
-				RE::Workshop::RegisterForItemMoved(WorkshopWatcher::GetSingleton());
-				RE::Workshop::RegisterForItemPlaced(WorkshopWatcher::GetSingleton());
+				SubscribeToBuildingEvents();
 				REX::INFO("Watch mode on: checking grids after every building action");
 			}
 			break;
@@ -1143,6 +1165,7 @@ namespace PGD
 				g_watch.clear();
 			}
 			g_actionsWatched = 0;
+			SubscribeToBuildingEvents();
 			ScanAll("save loaded"sv, true);
 			break;
 		case F4SE::MessagingInterface::kNewGame:
@@ -1157,6 +1180,7 @@ namespace PGD
 				g_watch.clear();
 			}
 			g_actionsWatched = 0;
+			SubscribeToBuildingEvents();
 			break;
 		default:
 			break;
